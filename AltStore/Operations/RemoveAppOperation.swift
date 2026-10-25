@@ -10,8 +10,6 @@ import Foundation
 
 import AltStoreCore
 
-import Minimuxer
-
 @objc(RemoveAppOperation)
 class RemoveAppOperation: ResultOperation<InstalledApp>, @unchecked Sendable
 {
@@ -45,10 +43,10 @@ class RemoveAppOperation: ResultOperation<InstalledApp>, @unchecked Sendable
             {
                 do
                 {
-                    // Prefer minimuxer when a pairing file is available; fall back to AltServer otherwise.
-                    if AppManager.shared.devicePairingFile != nil
+                    // Sideload on-device when Remote AltServer is set up and preferred; fall back to AltServer otherwise.
+                    if UserDefaults.shared.prefersRemoteAltServer
                     {
-                        try self.removeOnDevice(bundleIdentifier: bundleIdentifier)
+                        try await self.removeOnDevice(bundleIdentifier: bundleIdentifier)
                     }
                     else if let server = self.context.server
                     {
@@ -89,13 +87,12 @@ class RemoveAppOperation: ResultOperation<InstalledApp>, @unchecked Sendable
 
 private extension RemoveAppOperation
 {
-    func removeOnDevice(bundleIdentifier: String) throws
+    func removeOnDevice(bundleIdentifier: String) async throws
     {
-        guard AppManager.shared.isReachableOnDevice() else { throw OperationError.vpnNotConnected() }
-
         do
         {
-            try Minimuxer.removeApp(bundleId: bundleIdentifier)
+            let client = try AppManager.shared.makeOnDeviceClient()
+            try await client.removeApp(bundleIdentifier: bundleIdentifier)
             Logger.sideload.notice("Removed app \(bundleIdentifier, privacy: .public) from device")
         }
         catch
@@ -108,10 +105,17 @@ private extension RemoveAppOperation
     func removeViaServer(bundleIdentifier: String, server: Server, udid: String) async throws
     {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            
+            func finish(_ result: Result<Void, Error>)
+            {
+                guard !self.isFinished else { return }
+                continuation.resume(with: result)
+            }
+            
             ServerManager.shared.connect(to: server) { (result) in
                 switch result
                 {
-                case .failure(let error): continuation.resume(throwing: error)
+                case .failure(let error): finish(.failure(error))
                 case .success(let connection):
                     Logger.sideload.debug("Sending remove app request...")
 
@@ -121,7 +125,7 @@ private extension RemoveAppOperation
                         {
                         case .failure(let error):
                             Logger.sideload.error("Failed to send remove app request. \(error.localizedDescription, privacy: .public)")
-                            continuation.resume(throwing: error)
+                            finish(.failure(error))
 
                         case .success:
                             Logger.sideload.debug("Waiting for remove app response...")
@@ -130,15 +134,15 @@ private extension RemoveAppOperation
                                 {
                                 case .failure(let error):
                                     Logger.sideload.error("Failed to receive remove app response. \(error.localizedDescription, privacy: .public)")
-                                    continuation.resume(throwing: error)
+                                    finish(.failure(error))
 
                                 case .success(.error(let response)):
                                     Logger.sideload.error("Failed to remove app. \(response.error.localizedDescription, privacy: .public)")
-                                    continuation.resume(throwing: response.error)
+                                    finish(.failure(response.error))
 
-                                case .success(.removeApp): continuation.resume()
+                                case .success(.removeApp): finish(.success(()))
 
-                                case .success: continuation.resume(throwing: ALTServerError(.unknownResponse))
+                                case .success: finish(.failure(ALTServerError(.unknownResponse)))
                                 }
                             }
                         }

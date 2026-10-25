@@ -12,8 +12,6 @@ import AltStoreCore
 import AltSign
 import Roxas
 
-import Minimuxer
-
 @objc(RefreshAppOperation)
 class RefreshAppOperation: ResultOperation<InstalledApp>, @unchecked Sendable
 {
@@ -49,10 +47,10 @@ class RefreshAppOperation: ResultOperation<InstalledApp>, @unchecked Sendable
         {
             do
             {
-                // Prefer minimuxer when a pairing file is available; fall back to AltServer otherwise.
-                if AppManager.shared.devicePairingFile != nil
+                // Sideload on-device when Remote AltServer is set up and preferred; fall back to AltServer otherwise.
+                if UserDefaults.shared.prefersRemoteAltServer
                 {
-                    try self.refreshOnDevice(profiles: Set(profiles.values))
+                    try await self.refreshOnDevice(profiles: Set(profiles.values))
                 }
                 else if let server = self.context.server
                 {
@@ -78,15 +76,15 @@ class RefreshAppOperation: ResultOperation<InstalledApp>, @unchecked Sendable
 
 private extension RefreshAppOperation
 {
-    func refreshOnDevice(profiles: Set<ALTProvisioningProfile>) throws
+    func refreshOnDevice(profiles: Set<ALTProvisioningProfile>) async throws
     {
-        guard AppManager.shared.isReachableOnDevice() else { throw OperationError.vpnNotConnected() }
-
+        let client = try AppManager.shared.makeOnDeviceClient()
+        
         for profile in profiles
         {
             do
             {
-                try Minimuxer.installProvisioningProfile(profile: profile.data)
+                try await client.installProvisioningProfile(profile)
             }
             catch
             {
@@ -99,10 +97,17 @@ private extension RefreshAppOperation
     func refreshViaServer(profiles: [String: ALTProvisioningProfile], app: ALTApplication, server: Server, udid: String) async throws
     {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            
+            func finish(_ result: Result<Void, Error>)
+            {
+                guard !self.isFinished else { return }
+                continuation.resume(with: result)
+            }
+            
             ServerManager.shared.connect(to: server) { (result) in
                 switch result
                 {
-                case .failure(let error): continuation.resume(throwing: error)
+                case .failure(let error): finish(.failure(error))
                 case .success(let connection):
                     DatabaseManager.shared.persistentContainer.performBackgroundTask { (context) in
                         Logger.sideload.debug("Sending refresh app request...")
@@ -124,7 +129,7 @@ private extension RefreshAppOperation
 
                             switch result
                             {
-                            case .failure(let error): continuation.resume(throwing: error)
+                            case .failure(let error): finish(.failure(error))
                             case .success:
                                 Logger.sideload.debug("Waiting for refresh app response...")
 
@@ -133,17 +138,17 @@ private extension RefreshAppOperation
                                     {
                                     case .failure(let error):
                                         Logger.sideload.error("Failed to receive refresh app response. \(error.localizedDescription, privacy: .public)")
-                                        continuation.resume(throwing: error)
+                                        finish(.failure(error))
 
                                     case .success(.error(let response)):
                                         Logger.sideload.error("Failed to refresh app \(self.context.bundleIdentifier, privacy: .public). \(response.error.localizedDescription, privacy: .public)")
-                                        continuation.resume(throwing: response.error)
+                                        finish(.failure(response.error))
 
-                                    case .success(.installProvisioningProfiles): continuation.resume()
+                                    case .success(.installProvisioningProfiles): finish(.success(()))
 
                                     case .success:
                                         Logger.sideload.notice("Received unknown refresh app response for app \(self.context.bundleIdentifier, privacy: .public)")
-                                        continuation.resume(throwing: ALTServerError(.unknownResponse))
+                                        finish(.failure(ALTServerError(.unknownResponse)))
                                     }
                                 }
                             }

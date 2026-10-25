@@ -21,6 +21,7 @@ public extension Bundle
         public static let urlTypes = "CFBundleURLTypes"
         public static let exportedUTIs = "UTExportedTypeDeclarations"
         public static let backgroundModes = "UIBackgroundModes"
+        public static let backgroundTaskIDs = "BGTaskSchedulerPermittedIdentifiers"
         
         public static let untetherURL = "ALTFugu14UntetherURL"
         public static let untetherRequired = "ALTFugu14UntetherRequired"
@@ -44,11 +45,6 @@ public extension Bundle
     var certificateURL: URL {
         let certificateURL = self.bundleURL.appendingPathComponent("ALTCertificate.p12")
         return certificateURL
-    }
-    
-    var pairingFileURL: URL {
-        let pairingFileURL = self.bundleURL.appendingPathComponent("ALTPairingFile.dat")
-        return pairingFileURL
     }
 
     var altstorePlistURL: URL {

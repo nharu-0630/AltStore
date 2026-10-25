@@ -117,7 +117,7 @@ private extension FetchPairingFileOperation
 }
 
 // Device pairing file validated on init: must contain either UDID (lockdown) or private_key (RP-pairing).
-private struct PairingFile
+struct PairingFile
 {
     let data: Data
 
@@ -142,7 +142,7 @@ private struct PairingFile
 
         guard contents.UDID != nil || contents.private_key != nil else
         {
-            Logger.sideload.error("Invalid pairing file from AltServer: missing UDID/private_key.")
+            Logger.sideload.error("Invalid pairing file: missing UDID/private_key.")
             throw OperationError.invalidPairingFile()
         }
 

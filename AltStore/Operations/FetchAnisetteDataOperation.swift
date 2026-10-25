@@ -9,6 +9,7 @@
 import Foundation
 import CryptoKit
 import Combine
+import RegexBuilder
 
 import AltStoreCore
 import AltSign
@@ -46,7 +47,10 @@ extension FetchAnisetteDataOperation
 class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, @unchecked Sendable
 {
     let context: OperationContext
-    
+
+    // Set to Apple's X-Apple-I-MD-DATA to resynchronize the existing anisette data instead of fetching it normally.
+    var resynchronizationData: String?
+
     private let session: URLSession
     
     init(context: OperationContext)
@@ -82,7 +86,15 @@ class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, @unchecked S
 
                 let anisetteData: ALTAnisetteData
 
-                if AppManager.shared.devicePairingFile != nil
+                // Only the server that provisioned the adi.pb can resynchronize it, so go straight back to it.
+                if let sim = self.resynchronizationData
+                {
+                    guard let serverURL = UserDefaults.shared.preferredAnisetteServerURL else { throw AnisetteServerError.unavailable() }
+
+                    anisetteData = try await self.fetchAnisetteData(from: serverURL, resynchronizing: sim)
+                }
+                // Use Remote AltServer when set up and preferred.
+                else if UserDefaults.shared.prefersRemoteAltServer
                 {
                     // AltServerless route
                     anisetteData = try await self.fetchAnisetteDataFromAvailableServer()
@@ -94,6 +106,24 @@ class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, @unchecked S
                 else
                 {
                     throw OperationError.serverNotFound
+                }
+                
+                let regex = Regex {
+                    "com.apple.dt.Xcode/"
+                    OneOrMore {
+                        ChoiceOf {
+                            .digit
+                            "."
+                        }
+                    }
+                }
+                .ignoresCase()
+                
+                if anisetteData.deviceDescription.contains(regex)
+                {
+                    // Replace legacy Xcode identifier (which Apple's servers now reject) with akd's.
+                    let sanitizedDescription = anisetteData.deviceDescription.replacing(regex, with: "com.apple.akd/1.0")
+                    anisetteData.deviceDescription = sanitizedDescription
                 }
 
                 self.finish(.success(anisetteData))
@@ -178,7 +208,7 @@ private extension FetchAnisetteDataOperation
         catch
         {
             Logger.sideload.error("Failed to fetch remote anisette server list: \(error.localizedDescription, privacy: .public)")
-            throw OperationError.invalidAnisetteResponse()
+            throw AnisetteServerError.unavailable()
         }
 
         // Shuffle and try each server. If successful, set preferred URL.
@@ -197,11 +227,11 @@ private extension FetchAnisetteDataOperation
         }
 
         Logger.sideload.error("All remote anisette servers failed.")
-        throw OperationError.invalidAnisetteResponse()
+        throw AnisetteServerError.unavailable()
     }
     
     // Based on SideStore's FetchAnisetteDataOperation: https://github.com/SideStore/SideStore/blob/develop/AltStore/Operations/FetchAnisetteDataOperation.swift
-    func fetchAnisetteData(from serverURL: URL) async throws -> ALTAnisetteData
+    func fetchAnisetteData(from serverURL: URL, resynchronizing sim: String? = nil) async throws -> ALTAnisetteData
     {
         // 1. Fetch client_info from the server
         let clientInfoURL = serverURL.appending(components: "v3", "client_info")
@@ -215,37 +245,41 @@ private extension FetchAnisetteDataOperation
         let decoder = Foundation.JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         
-        let response: Response = try await self.send(URLRequest(url: clientInfoURL), decoder: decoder)
-
-        // 2. Load or generate the persisted device identity (16 random bytes -> derives identifier, localUserID, deviceID)
+        let response: Response = try await self.send(URLRequest(url: clientInfoURL), decoder: decoder, anisetteServerURL: serverURL)
+        
+        // 2. Provision against this server unless we have a cached anisette identifier + adi.pb with the same client info.
+        // A cached adi.pb from a different anisette implementation is no longer accepted, so discard it when the client info changes.
         let identity: AnisetteIdentity
-        if let id = Keychain.shared.anisetteIdentityKey
+        let adiPB: Data
+        if let id = Keychain.shared.anisetteIdentityKey, let pb = Keychain.shared.anisetteADIPB, Keychain.shared.anisetteProvisioningClientInfo == response.clientInfo
         {
             identity = AnisetteIdentity(bytes: id)
-        }
-        else
-        {
-            identity = AnisetteIdentity.make()
-            Keychain.shared.anisetteIdentityKey = identity.bytes
-        }
-
-        // 3. Provision against this server if we don't have a cached adi.pb
-        let adiPB: Data
-        if let pb = Keychain.shared.anisetteADIPB
-        {
             adiPB = pb
         }
         else
         {
-            Logger.sideload.notice("No cached adi.pb; running anisette provisioning against \(serverURL.absoluteString, privacy: .public).")
-            adiPB = try await self.provision(against: serverURL, clientInfo: response.clientInfo, userAgent: response.userAgent, identity: identity)
-            Keychain.shared.anisetteADIPB = adiPB
-        }
-        
-        // 4. Fetch anisette headers
-        let (machineID, oneTimePassword, routingInfo) = try await self.fetchHeaders(from: serverURL, identity: identity, adiPB: adiPB)
+            // A resynchronization only makes sense for the adi.pb Apple just rejected, so never provision a new one here.
+            guard sim == nil else { throw AnisetteServerError.invalidResponse(serverURL: serverURL) }
 
-        // 5. Construct & return ALTAnisetteData
+            Logger.sideload.notice("No up-to-date cached adi.pb; running anisette provisioning against \(serverURL.absoluteString, privacy: .public).")
+            
+            identity = AnisetteIdentity.make()
+            adiPB = try await self.provision(against: serverURL, clientInfo: response.clientInfo, userAgent: response.userAgent, identity: identity)
+            
+            Keychain.shared.anisetteIdentityKey = identity.bytes
+            Keychain.shared.anisetteADIPB = adiPB
+            Keychain.shared.anisetteProvisioningClientInfo = response.clientInfo
+        }
+
+        // 3. Fetch anisette headers
+        if sim != nil
+        {
+            Logger.sideload.notice("Resynchronizing anisette data against \(serverURL.absoluteString, privacy: .public).")
+        }
+
+        let (machineID, oneTimePassword, routingInfo) = try await self.fetchHeaders(from: serverURL, identity: identity, adiPB: adiPB, sim: sim)
+
+        // 4. Construct & return ALTAnisetteData
         return ALTAnisetteData(
             machineID: machineID,
             oneTimePassword: oneTimePassword,
@@ -260,7 +294,7 @@ private extension FetchAnisetteDataOperation
         )
     }
 
-    func fetchHeaders(from serverURL: URL, identity: AnisetteIdentity, adiPB: Data) async throws -> (machineID: String, oneTimePassword: String, routingInfo: UInt64)
+    func fetchHeaders(from serverURL: URL, identity: AnisetteIdentity, adiPB: Data, sim: String? = nil) async throws -> (machineID: String, oneTimePassword: String, routingInfo: UInt64)
     {
         let headersURL = serverURL.appending(components: "v3", "get_headers")
 
@@ -272,9 +306,17 @@ private extension FetchAnisetteDataOperation
         {
             var identifier: String
             var adi_pb: String
+            // Only sent when resynchronizing, so the server knows which identity to synchronize.
+            var sim: String?
+            var device_id: String?
+            var md_lu: String?
         }
 
-        let body = Body(identifier: identity.identifier, adi_pb: String(decoding: adiPB, as: UTF8.self))
+        let body = Body(identifier: identity.identifier,
+                        adi_pb: String(decoding: adiPB, as: UTF8.self),
+                        sim: sim,
+                        device_id: sim == nil ? nil : identity.deviceID,
+                        md_lu: sim == nil ? nil : identity.localUserID)
         request.httpBody = try JSONEncoder().encode(body)
 
         struct Response: Decodable
@@ -295,12 +337,12 @@ private extension FetchAnisetteDataOperation
             }
         }
 
-        let response: Response = try await self.send(request, decoder: Foundation.JSONDecoder())
+        let response: Response = try await self.send(request, decoder: Foundation.JSONDecoder(), anisetteServerURL: serverURL)
 
         guard response.result != "GetHeadersError" else
         {
             Logger.sideload.error("Anisette headers request returned error: \(response.message ?? "(no message)", privacy: .public)")
-            throw OperationError.invalidAnisetteResponse()
+            throw AnisetteServerError.invalidResponse(serverURL: serverURL, debugDescription: response.message)
         }
 
         guard let machineID = response.machineID,
@@ -310,7 +352,7 @@ private extension FetchAnisetteDataOperation
         else
         {
             Logger.sideload.error("Anisette headers response was missing required fields.")
-            throw OperationError.invalidAnisetteResponse()
+            throw AnisetteServerError.invalidResponse(serverURL: serverURL)
         }
 
         return (machineID, oneTimePassword, routingInfo)
@@ -338,7 +380,7 @@ private extension FetchAnisetteDataOperation
             }
         }
 
-        let lookupResponse: Response = try await self.send(lookupRequest, decoder: PropertyListDecoder())
+        let lookupResponse: Response = try await self.send(lookupRequest, decoder: PropertyListDecoder(), anisetteServerURL: nil)
         
         guard let startProvisioningURL = URL(string: lookupResponse.urls.midStartProvisioning),
               let endProvisioningURL = URL(string: lookupResponse.urls.midFinishProvisioning)
@@ -365,7 +407,7 @@ private extension FetchAnisetteDataOperation
             
             guard case .string(let text) = message, let data = text.data(using: .utf8) else {
                 Logger.sideload.error("Received unexpected non-string message from anisette server.")
-                throw OperationError.invalidAnisetteResponse()
+                throw AnisetteServerError.invalidResponse(serverURL: serverURL)
             }
 
             struct Message: Decodable
@@ -417,7 +459,7 @@ private extension FetchAnisetteDataOperation
                     var Response: StartMessage
                 }
 
-                let startResponse: Response = try await self.send(startRequest, decoder: PropertyListDecoder())
+                let startResponse: Response = try await self.send(startRequest, decoder: PropertyListDecoder(), anisetteServerURL: nil)
 
                 let message = StartMessage(spim: startResponse.Response.spim)
                 let data = try jsonEncoder.encode(message)
@@ -428,7 +470,7 @@ private extension FetchAnisetteDataOperation
             case "GiveEndProvisioningData":
                 guard let cpim = response.cpim else {
                     Logger.sideload.error("GiveEndProvisioningData message didn't include cpim.")
-                    throw OperationError.invalidAnisetteResponse()
+                    throw AnisetteServerError.invalidResponse(serverURL: serverURL)
                 }
                 
                 var endRequest = self.makeAnisetteRequest(for: endProvisioningURL, clientInfo: clientInfo, userAgent: userAgent, identity: identity)
@@ -459,7 +501,7 @@ private extension FetchAnisetteDataOperation
                     var Response: EndMessage
                 }
 
-                let endResponse: Response = try await self.send(endRequest, decoder: PropertyListDecoder())
+                let endResponse: Response = try await self.send(endRequest, decoder: PropertyListDecoder(), anisetteServerURL: nil)
 
                 let message = EndMessage(ptm: endResponse.Response.ptm, tk: endResponse.Response.tk)
                 let data = try jsonEncoder.encode(message)
@@ -470,7 +512,7 @@ private extension FetchAnisetteDataOperation
             case "ProvisioningSuccess":
                 guard let adiPB = response.adi_pb, let adiPBData = adiPB.data(using: .utf8) else {
                     Logger.sideload.error("ProvisioningSuccess message didn't include adi_pb.")
-                    throw OperationError.invalidAnisetteResponse()
+                    throw AnisetteServerError.invalidResponse(serverURL: serverURL)
                 }
                                 
                 Logger.sideload.notice("Provisioning succeeded.")
@@ -480,7 +522,7 @@ private extension FetchAnisetteDataOperation
             default:
                 // Any unrecognized result is treated as fatal — we don't know what it means, so don't assume it's safe to ignore.
                 Logger.sideload.error("Anisette server returned unrecognized result: \(response.result, privacy: .public) — \(response.message ?? "", privacy: .public)")
-                throw OperationError.invalidAnisetteResponse()
+                throw AnisetteServerError.invalidResponse(serverURL: serverURL, debugDescription: response.message)
             }
         }
     }
@@ -488,26 +530,58 @@ private extension FetchAnisetteDataOperation
 
 private extension FetchAnisetteDataOperation
 {
-    func send<T: Decodable, Decoder: TopLevelDecoder>(_ request: URLRequest, decoder: Decoder) async throws -> T where Decoder.Input == Data
+    func send<T: Decodable, Decoder: TopLevelDecoder>(_ request: URLRequest, decoder: Decoder, anisetteServerURL: URL?) async throws -> T where Decoder.Input == Data
     {
-        let (data, urlResponse) = try await self.session.data(for: request)
-
-        if let urlResponse = urlResponse as? HTTPURLResponse
+        let data: Data
+        let urlResponse: URLResponse
+        do
         {
-            guard urlResponse.statusCode == 200 else
-            {
-                Logger.sideload.error("Request to \(request.url?.absoluteString ?? "?", privacy: .public) failed with status \(urlResponse.statusCode).")
-                
-                if urlResponse.statusCode == 429 // TODO: create specific operation error case
-                {
-                    throw OperationError.unknown(failureReason: String(localized: "Too many requests. Please wait a moment and try again.", comment: nil))
-                }
-                
-                throw OperationError.unknown(failureReason: String(localized: "The server returned HTTP error code \(urlResponse.statusCode).", comment: nil))
-            }
+            (data, urlResponse) = try await self.session.data(for: request)
         }
+        catch
+        {
+            // We want to catch specific errors that indicate an issue with the anisette server, so
+            // we can prompt users to try again or select a new server. All other errors fall through.
+            let serverUnavailableErrorCodes: [URLError.Code] = [.cannotConnectToHost, .cannotFindHost, .timedOut, .badServerResponse]
+            
+            if anisetteServerURL != nil, let urlError = error as? URLError, serverUnavailableErrorCodes.contains(urlError.code)
+            {
+                throw AnisetteServerError.unavailable(serverURL: anisetteServerURL, underlyingError: urlError)
+            }
+            
+            throw error
+        }
+        
+        if let urlResponse = urlResponse as? HTTPURLResponse, urlResponse.statusCode != 200
+        {
+            Logger.sideload.error("Request to \(request.url?.absoluteString ?? "?", privacy: .public) failed with status \(urlResponse.statusCode).")
+            
+            if urlResponse.statusCode == 429 // TODO: create specific operation error case
+            {
+                throw OperationError.unknown(failureReason: String(localized: "Too many requests. Please wait a moment and try again.", comment: nil))
+            }
+            
+            if anisetteServerURL != nil
+            {
+                throw AnisetteServerError.unavailable(serverURL: anisetteServerURL, debugDescription: String(localized: "The server returned HTTP error code \(urlResponse.statusCode)."))
+            }
+            
+            throw OperationError.unknown(failureReason: String(localized: "The server returned HTTP error code \(urlResponse.statusCode).", comment: nil))
+        }
+        
+        do
+        {
+            return try decoder.decode(T.self, from: data)
+        }
+        catch
+        {
+            if anisetteServerURL != nil
+            {
+                throw AnisetteServerError.invalidResponse(serverURL: anisetteServerURL, underlyingError: error)
+            }
 
-        return try decoder.decode(T.self, from: data)
+            throw error
+        }
     }
     
     func makeAnisetteRequest(for url: URL, clientInfo: String, userAgent: String, identity: AnisetteIdentity) -> URLRequest

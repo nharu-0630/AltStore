@@ -12,8 +12,6 @@ import AltStoreCore
 import AltSign
 import Roxas
 
-import Minimuxer
-
 @objc(DeactivateAppOperation)
 class DeactivateAppOperation: ResultOperation<InstalledApp>, @unchecked Sendable
 {
@@ -48,10 +46,10 @@ class DeactivateAppOperation: ResultOperation<InstalledApp>, @unchecked Sendable
             {
                 do
                 {
-                    // Prefer minimuxer when a pairing file is available; fall back to AltServer otherwise.
-                    if AppManager.shared.devicePairingFile != nil
+                    // Deactivate on-device when Remote AltServer is set up and preferred; fall back to AltServer otherwise.
+                    if UserDefaults.shared.prefersRemoteAltServer
                     {
-                        try self.deactivateOnDevice(bundleIdentifiers: bundleIdentifiers)
+                        try await self.deactivateOnDevice(bundleIdentifiers: bundleIdentifiers)
                     }
                     else if let server = self.context.server
                     {
@@ -94,46 +92,28 @@ private extension DeactivateAppOperation
 {
     // Mirrors AltServer's `removeProvisioningProfilesForBundleIdentifiers:`: list profiles
     // installed on the device, filter by bundle identifier, remove each by UUID.
-    func deactivateOnDevice(bundleIdentifiers: Set<String>) throws
+    func deactivateOnDevice(bundleIdentifiers: Set<String>) async throws
     {
-        guard AppManager.shared.isReachableOnDevice() else { throw OperationError.vpnNotConnected() }
-
-        // misagent doesn't expose a remove-by-bundle-ID primitive, so drop installed
-        // profiles into a temp directory and filter to the ones we want to remove.
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let profilesPath: String
+        // misagent doesn't expose a remove-by-bundle-ID primitive, so list the installed
+        // profiles and filter to the ones we want to remove.
+        let client = try AppManager.shared.makeOnDeviceClient()
+        
+        let profiles: [ALTProvisioningProfile]
         do
         {
-            profilesPath = try Minimuxer.dumpProfiles(docsPath: directory.path)
+            profiles = try await client.installedProvisioningProfiles()
         }
         catch
         {
-            Logger.sideload.error("Failed to list provisioning profiles via minimuxer: \(error.localizedDescription, privacy: .public)")
+            Logger.sideload.error("Failed to list provisioning profiles: \(error.localizedDescription, privacy: .public)")
             throw (error as NSError).withLocalizedFailure(String(localized: "Failed to deactivate app."))
         }
-
-        let profilesDirectory = URL(fileURLWithPath: profilesPath)
-        let profileURLs: [URL]
-        do
-        {
-            profileURLs = try FileManager.default.contentsOfDirectory(at: profilesDirectory, includingPropertiesForKeys: nil)
-                .filter { $0.pathExtension.lowercased() == "mobileprovision" }
-        }
-        catch
-        {
-            Logger.sideload.error("Failed to read provisioning profiles directory at \(profilesDirectory.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            throw (error as NSError).withLocalizedFailure(String(localized: "Failed to deactivate app."))
-        }
-        let profiles = profileURLs.compactMap { ALTProvisioningProfile(url: $0) }
 
         for profile in profiles where bundleIdentifiers.contains(profile.bundleIdentifier)
         {
             do
             {
-                try Minimuxer.removeProvisioningProfile(id: profile.uuid.uuidString.lowercased())
+                try await client.removeProvisioningProfile(profile)
                 Logger.sideload.notice("Removed provisioning profile for \(profile.bundleIdentifier, privacy: .public)")
             }
             catch
@@ -147,10 +127,17 @@ private extension DeactivateAppOperation
     func deactivateViaServer(bundleIdentifiers: Set<String>, server: Server, udid: String) async throws
     {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            
+            func finish(_ result: Result<Void, Error>)
+            {
+                guard !self.isFinished else { return }
+                continuation.resume(with: result)
+            }
+            
             ServerManager.shared.connect(to: server) { (result) in
                 switch result
                 {
-                case .failure(let error): continuation.resume(throwing: error)
+                case .failure(let error): finish(.failure(error))
                 case .success(let connection):
                     Logger.sideload.notice("Sending deactivate app request...")
 
@@ -160,7 +147,7 @@ private extension DeactivateAppOperation
                         {
                         case .failure(let error):
                             Logger.sideload.error("Failed to send deactivate app request. \(error.localizedDescription, privacy: .public)")
-                            continuation.resume(throwing: error)
+                            finish(.failure(error))
 
                         case .success:
                             Logger.sideload.debug("Waiting for deactivate app response...")
@@ -169,15 +156,15 @@ private extension DeactivateAppOperation
                                 {
                                 case .failure(let error):
                                     Logger.sideload.error("Failed to receive deactivate app response. \(error.localizedDescription, privacy: .public)")
-                                    continuation.resume(throwing: error)
+                                    finish(.failure(error))
 
                                 case .success(.error(let response)):
                                     Logger.sideload.error("Failed to deactivate app. \(response.error.localizedDescription, privacy: .public)")
-                                    continuation.resume(throwing: response.error)
+                                    finish(.failure(response.error))
 
-                                case .success(.removeProvisioningProfiles): continuation.resume()
+                                case .success(.removeProvisioningProfiles): finish(.success(()))
 
-                                case .success: continuation.resume(throwing: ALTServerError(.unknownResponse))
+                                case .success: finish(.failure(ALTServerError(.unknownResponse)))
                                 }
                             }
                         }
