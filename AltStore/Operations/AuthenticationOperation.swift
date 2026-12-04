@@ -504,6 +504,14 @@ private extension AuthenticationOperation
             {
             case .failure(let error): completionHandler(.failure(error))
             case .success(let teams):
+                // Reuse the installed signing team so refreshing AltStore keeps its bundle identifier.
+                if
+                    let installedTeamID = ALTApplication(fileURL: Bundle.main.bundleURL)?.provisioningProfile?.teamIdentifier,
+                    let installedTeam = teams.first(where: { $0.identifier == installedTeamID })
+                {
+                    return completionHandler(.success(installedTeam))
+                }
+
                 DatabaseManager.shared.persistentContainer.performBackgroundTask { (context) in
                     if let activeTeam = DatabaseManager.shared.activeTeam(in: context), let altTeam = teams.first(where: { $0.identifier == activeTeam.identifier })
                     {
