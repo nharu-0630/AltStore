@@ -5,7 +5,7 @@ mkdir -p out
 xcodebuild -version
 build() {
     xcodebuild -workspace AltStore.xcworkspace -scheme "$scheme" -configuration Release \
-        -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO -quiet "$@" build
+        -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO RUN_CLANG_STATIC_ANALYZER=NO -quiet "$@" build
 }
 products="$RUNNER_TEMP/DerivedData/Build/Products"
 case "$scheme" in
