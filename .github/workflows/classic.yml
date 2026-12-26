@@ -1,0 +1,73 @@
+name: Patched AltStore Classic
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 19 * * *'
+  push:
+    branches: [marketplace]
+    paths: ['.github/classic/**', '.github/workflows/classic.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: classic-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.source.outputs.upstream }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api repos/altstoreio/AltStore/commits/classic --jq .sha)
+          echo "upstream=$sha" >> "$GITHUB_OUTPUT"
+          echo "Upstream Classic commit: $sha" >> "$GITHUB_STEP_SUMMARY"
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '.artifacts[] | select(.expired == false) | .name')
+            if grep -Fxq "AltServer-$sha-$GITHUB_SHA" <<< "$artifacts" && grep -Fxq "AltStore-$sha-$GITHUB_SHA" <<< "$artifacts"; then
+              echo 'Both builds are available.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scheme: [AltServer, AltStore]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/classic
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: altstoreio/AltStore
+          ref: ${{ needs.check.outputs.upstream }}
+          path: source
+          submodules: recursive
+          persist-credentials: false
+      - name: Apply team picker and build unsigned app
+        working-directory: source
+        run: |
+          git apply --check ../.github/classic/team-picker.patch
+          git apply ../.github/classic/team-picker.patch
+          bash ../.github/classic/build.sh "${{ matrix.scheme }}"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ${{ matrix.scheme }}-${{ needs.check.outputs.upstream }}-${{ github.sha }}
+          path: source/out/*
+          if-no-files-found: error
+          retention-days: 30

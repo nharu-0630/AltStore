@@ -1,0 +1,114 @@
+diff --git a/AltServer/Devices/ALTDeviceManager+Installation.swift b/AltServer/Devices/ALTDeviceManager+Installation.swift
+index df1456e0..7edc7db4 100644
+--- a/AltServer/Devices/ALTDeviceManager+Installation.swift
++++ b/AltServer/Devices/ALTDeviceManager+Installation.swift
+@@ -497,21 +497,44 @@ private extension ALTDeviceManager
+             {
+                 let teams = try Result(teams, error).get()
+                 
+-                if let team = teams.first(where: { $0.type == .individual })
+-                {
+-                    return completionHandler(.success(team))
+-                }
+-                else if let team = teams.first(where: { $0.type == .free })
+-                {
+-                    return completionHandler(.success(team))
+-                }
+-                else if let team = teams.first
+-                {
+-                    return completionHandler(.success(team))
+-                }
+-                else
+-                {
+-                    throw OperationError(.noTeam)
++                guard let firstTeam = teams.first else { throw OperationError(.noTeam) }
++                guard teams.count > 1 else { return completionHandler(.success(firstTeam)) }
++
++                DispatchQueue.main.async {
++                    let teamPicker = NSPopUpButton(frame: .zero, pullsDown: false)
++                    for team in teams
++                    {
++                        let type: String
++                        switch team.type
++                        {
++                        case .individual: type = NSLocalizedString("Individual", comment: "")
++                        case .organization: type = NSLocalizedString("Organization", comment: "")
++                        case .free: type = NSLocalizedString("Free", comment: "")
++                        default: type = NSLocalizedString("Unknown", comment: "")
++                        }
++
++                        let title = String(format: NSLocalizedString("%@ (%@, %@)", comment: "Team name, type, and ID"), team.name, type, team.identifier)
++                        teamPicker.menu?.addItem(withTitle: title, action: nil, keyEquivalent: "")
++                    }
++
++                    let preferredIndex = teams.firstIndex { $0.type == .individual }
++                        ?? teams.firstIndex { $0.type == .organization }
++                        ?? teams.firstIndex { $0.type == .free }
++                        ?? 0
++                    teamPicker.selectItem(at: preferredIndex)
++                    teamPicker.sizeToFit()
++
++                    let alert = NSAlert()
++                    alert.messageText = NSLocalizedString("Choose a Signing Team", comment: "")
++                    alert.informativeText = NSLocalizedString("To update an existing app, choose the team that signed it. Choosing a different team may install a second copy.", comment: "")
++                    alert.accessoryView = teamPicker
++                    alert.window.initialFirstResponder = teamPicker
++                    alert.addButton(withTitle: NSLocalizedString("Continue", comment: ""))
++                    alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
++
++                    NSRunningApplication.current.activate(options: .activateIgnoringOtherApps)
++                    guard alert.runModal() == .alertFirstButtonReturn else { return completionHandler(.failure(OperationError.cancelled)) }
++                    completionHandler(.success(teams[teamPicker.indexOfSelectedItem]))
+                 }
+             }
+             catch
+diff --git a/AltStore.xcodeproj/project.pbxproj b/AltStore.xcodeproj/project.pbxproj
+index c95c73a6..7d5f3bdf 100644
+--- a/AltStore.xcodeproj/project.pbxproj
++++ b/AltStore.xcodeproj/project.pbxproj
+@@ -2761,7 +2761,6 @@
+ 			);
+ 			name = AltServer;
+ 			packageProductDependencies = (
+-				BF088D352501A821008082D9 /* AltSign-Dynamic */,
+ 				D58D5F2D26DFE68E00E55E38 /* LaunchAtLogin */,
+ 				CA1DE71000000000000005A1 /* IDevice */,
+ 				D53FB4C0305372F6000546E8 /* AltSign-Static */,
+@@ -2930,7 +2929,6 @@
+ 			name = AltJIT;
+ 			packageProductDependencies = (
+ 				D5FB7A2D2AA2859400EF863D /* ArgumentParser */,
+-				D52DD35D2AAA89A600A7F2B6 /* AltSign-Dynamic */,
+ 				D53FB4C330537302000546E8 /* AltSign-Static */,
+ 			);
+ 			productName = AltJIT;
+diff --git a/AltStore/Operations/AuthenticationOperation.swift b/AltStore/Operations/AuthenticationOperation.swift
+index 7f433607..9d4e280a 100644
+--- a/AltStore/Operations/AuthenticationOperation.swift
++++ b/AltStore/Operations/AuthenticationOperation.swift
+@@ -481,6 +481,10 @@ private extension AuthenticationOperation
+             {
+                 return completionHandler(.success(team))
+             }
++            else if let team = teams.first(where: { $0.type == .organization })
++            {
++                return completionHandler(.success(team))
++            }
+             else if let team = teams.first(where: { $0.type == .free })
+             {
+                 return completionHandler(.success(team))
+@@ -500,6 +504,14 @@ private extension AuthenticationOperation
+             {
+             case .failure(let error): completionHandler(.failure(error))
+             case .success(let teams):
++                // Reuse the installed signing team so refreshing AltStore keeps its bundle identifier.
++                if
++                    let installedTeamID = ALTApplication(fileURL: Bundle.main.bundleURL)?.provisioningProfile?.teamIdentifier,
++                    let installedTeam = teams.first(where: { $0.identifier == installedTeamID })
++                {
++                    return completionHandler(.success(installedTeam))
++                }
++
+                 DatabaseManager.shared.persistentContainer.performBackgroundTask { (context) in
+                     if let activeTeam = DatabaseManager.shared.activeTeam(in: context), let altTeam = teams.first(where: { $0.identifier == activeTeam.identifier })
+                     {
