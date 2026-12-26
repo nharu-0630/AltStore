@@ -497,25 +497,44 @@ private extension ALTDeviceManager
             {
                 let teams = try Result(teams, error).get()
                 
-                if let team = teams.first(where: { $0.type == .individual })
-                {
-                    return completionHandler(.success(team))
-                }
-                else if let team = teams.first(where: { $0.type == .organization })
-                {
-                    return completionHandler(.success(team))
-                }
-                else if let team = teams.first(where: { $0.type == .free })
-                {
-                    return completionHandler(.success(team))
-                }
-                else if let team = teams.first
-                {
-                    return completionHandler(.success(team))
-                }
-                else
-                {
-                    throw OperationError(.noTeam)
+                guard let firstTeam = teams.first else { throw OperationError(.noTeam) }
+                guard teams.count > 1 else { return completionHandler(.success(firstTeam)) }
+
+                DispatchQueue.main.async {
+                    let teamPicker = NSPopUpButton(frame: .zero, pullsDown: false)
+                    for team in teams
+                    {
+                        let type: String
+                        switch team.type
+                        {
+                        case .individual: type = NSLocalizedString("Individual", comment: "")
+                        case .organization: type = NSLocalizedString("Organization", comment: "")
+                        case .free: type = NSLocalizedString("Free", comment: "")
+                        default: type = NSLocalizedString("Unknown", comment: "")
+                        }
+
+                        let title = String(format: NSLocalizedString("%@ (%@, %@)", comment: "Team name, type, and ID"), team.name, type, team.identifier)
+                        teamPicker.menu?.addItem(withTitle: title, action: nil, keyEquivalent: "")
+                    }
+
+                    let preferredIndex = teams.firstIndex { $0.type == .individual }
+                        ?? teams.firstIndex { $0.type == .organization }
+                        ?? teams.firstIndex { $0.type == .free }
+                        ?? 0
+                    teamPicker.selectItem(at: preferredIndex)
+                    teamPicker.sizeToFit()
+
+                    let alert = NSAlert()
+                    alert.messageText = NSLocalizedString("Choose a Signing Team", comment: "")
+                    alert.informativeText = NSLocalizedString("To update an existing app, choose the team that signed it. Choosing a different team may install a second copy.", comment: "")
+                    alert.accessoryView = teamPicker
+                    alert.window.initialFirstResponder = teamPicker
+                    alert.addButton(withTitle: NSLocalizedString("Continue", comment: ""))
+                    alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+
+                    NSRunningApplication.current.activate(options: .activateIgnoringOtherApps)
+                    guard alert.runModal() == .alertFirstButtonReturn else { return completionHandler(.failure(OperationError.cancelled)) }
+                    completionHandler(.success(teams[teamPicker.indexOfSelectedItem]))
                 }
             }
             catch
