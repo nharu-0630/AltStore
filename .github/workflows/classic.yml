@@ -11,10 +11,6 @@ permissions:
   contents: read
   actions: read
 
-concurrency:
-  group: classic-build
-  cancel-in-progress: false
-
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -38,9 +34,31 @@ jobs:
           fi
           echo "build=true" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.source.outputs.build == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/classic
+      - name: Check patch against upstream before requesting a Mac
+        if: steps.source.outputs.build == 'true'
+        env:
+          UPSTREAM: ${{ steps.source.outputs.upstream }}
+        run: |
+          git init -q source
+          cd source
+          git remote add upstream https://github.com/altstoreio/AltStore.git
+          git fetch --depth=1 --filter=blob:none upstream "$UPSTREAM"
+          git restore --source=FETCH_HEAD --worktree -- \
+            AltServer/Devices/ALTDeviceManager+Installation.swift \
+            AltStore/Operations/AuthenticationOperation.swift \
+            AltStore.xcodeproj/project.pbxproj
+          git apply --check ../.github/classic/team-picker.patch
+          echo "Patch applies cleanly to $UPSTREAM" >> "$GITHUB_STEP_SUMMARY"
+
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
+    concurrency: classic-build-${{ matrix.scheme }}
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
