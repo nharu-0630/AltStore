@@ -7,6 +7,8 @@ on:
     branches: [marketplace]
     paths: ['.github/classic/**', '.github/workflows/classic.yml']
 
+concurrency: classic-release
+
 permissions:
   contents: read
   actions: read
@@ -17,6 +19,7 @@ jobs:
     outputs:
       upstream: ${{ steps.source.outputs.upstream }}
       build: ${{ steps.source.outputs.build }}
+      tag: ${{ steps.source.outputs.tag }}
     steps:
       - id: source
         env:
@@ -25,12 +28,11 @@ jobs:
           sha=$(gh api repos/altstoreio/AltStore/commits/classic --jq .sha)
           echo "upstream=$sha" >> "$GITHUB_OUTPUT"
           echo "Upstream Classic commit: $sha" >> "$GITHUB_STEP_SUMMARY"
-          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
-            artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '.artifacts[] | select(.expired == false) | .name')
-            if grep -Fxq "AltServer-$sha-$GITHUB_SHA" <<< "$artifacts" && grep -Fxq "AltStore-$sha-$GITHUB_SHA" <<< "$artifacts"; then
-              echo 'Both builds are available.' >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
+          tag="classic-${sha:0:12}-${GITHUB_SHA:0:12}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_EVENT_NAME == schedule ]] && gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -qx false; then
+            echo "Already published $tag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
           echo "build=true" >> "$GITHUB_OUTPUT"
 
@@ -58,8 +60,7 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
-    concurrency: classic-build-${{ matrix.scheme }}
-    runs-on: macos-15
+    runs-on: macos-26-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 45
@@ -91,3 +92,53 @@ jobs:
           path: source/out/*
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    needs: [check, build]
+    if: github.ref == 'refs/heads/marketplace'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      UPSTREAM: ${{ needs.check.outputs.upstream }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/classic
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: AltServer-${{ env.UPSTREAM }}-${{ github.sha }}
+          path: dist
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: AltStore-${{ env.UPSTREAM }}-${{ github.sha }}
+          path: dist
+      - name: Verify packages and prepare checksums
+        run: |
+          python3 .github/classic/verify.py
+          cp .github/classic/{team-picker.patch,build.sh} dist/
+          cd dist
+          sha256sum AltServer.zip AltStore.ipa team-picker.patch build.sh > SHA256SUMS
+      - name: Publish both packages together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/marketplace" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api repos/altstoreio/AltStore/commits/classic --jq .sha)" = "$UPSTREAM"
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ $draft == false ]]; then
+              echo "Already published $TAG"
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" \
+              --title "AltStore Classic · Team picker · ${UPSTREAM:0:12}" \
+              --notes "Unofficial unsigned builds for Apple silicon and iOS. Sign before installation.
+
+          [Classic source](https://github.com/altstoreio/AltStore/tree/$UPSTREAM) · [Patch and build instructions](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/.github/classic) · [Build](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          fi
+          gh release upload "$TAG" dist/{AltServer.zip,AltStore.ipa,team-picker.patch,build.sh,SHA256SUMS} --clobber
+          gh release edit "$TAG" --draft=false --latest

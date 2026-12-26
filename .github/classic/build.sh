@@ -10,7 +10,7 @@ build() {
 products="$RUNNER_TEMP/DerivedData/Build/Products"
 case "$scheme" in
     AltServer)
-        build -destination 'platform=macOS,arch=arm64' ONLY_ACTIVE_ARCH=YES MACOSX_DEPLOYMENT_TARGET=13.0
+        build -destination 'generic/platform=macOS' ARCHS=arm64 ONLY_ACTIVE_ARCH=NO MACOSX_DEPLOYMENT_TARGET=13.0
         app="$products/Release/AltServer.app"
         grep -aFq 'Choose a Signing Team' "$app/Contents/MacOS/AltServer"
         ditto -c -k --keepParent "$app" out/AltServer.zip
