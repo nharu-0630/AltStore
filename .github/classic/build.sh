@@ -22,7 +22,16 @@ case "$scheme" in
         build -destination 'generic/platform=iOS' IPHONEOS_DEPLOYMENT_TARGET=17.4 \
             LIBRARY_SEARCH_PATHS="$RUNNER_TEMP/libs \$(inherited)"
         mkdir Payload
-        ditto "$products/Release-iphoneos/AltStore.app" Payload/AltStore.app
+        app=Payload/AltStore.app
+        ditto "$products/Release-iphoneos/AltStore.app" "$app"
+        # AltServer reads the app groups to provision from the signature, so an unsigned app loses its shared data.
+        for framework in "$app"/Frameworks/*.framework; do
+            codesign --force --sign - "$framework"
+        done
+        codesign --force --sign - --generate-entitlement-der \
+            --entitlements AltWidget/AltWidgetExtension.entitlements "$app/PlugIns/AltWidgetExtension.appex"
+        codesign --force --sign - --generate-entitlement-der --entitlements AltStore/AltStore.entitlements "$app"
+        codesign --verify --deep --strict "$app"
         ditto -c -k --keepParent Payload out/AltStore.ipa
         ;;
     *) exit 1 ;;

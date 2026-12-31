@@ -20,7 +20,7 @@ bash ../build.sh AltServer
 bash ../build.sh AltStore
 ```
 
-The unsigned packages are in `source/out`. Verify downloaded release files with `shasum -a 256 -c SHA256SUMS` in the directory containing all five assets.
+The packages are in `source/out`. They have no signing identity, but the IPA is ad hoc signed so that it keeps its app group entitlement. Without it, AltStore fails to launch and loses its list of installed apps. Verify downloaded release files with `shasum -a 256 -c SHA256SUMS` in the directory containing all five assets.
 
 ## Maintain the patch
 
